@@ -153,9 +153,8 @@ local function pull(t)
 end
 
 ------------------------------------------------------------------
--- ReactNET: read-only NTM/RBMK component bridge over wireless modems.
--- Each ReactOS computer shares only telemetry methods; every peer sees
--- virtual component addresses through the normal component API.
+-- ReactNET: NTM/RBMK component bridge over wireless modems.
+-- Peers see remote devices through the normal component API.
 ------------------------------------------------------------------
 do
 local rnPort, rnMagic = 48371, "REACTNET1"
@@ -168,9 +167,18 @@ local function rnAllowedType(kind)
   return type(kind) == "string" and (kind:match("^ntm_") ~= nil or kind == "rbmk_console")
 end
 local function rnAllowedMethod(method)
-  return type(method) == "string" and (method:match("^get[%w_]*$") ~= nil
-    or method:match("^is[%w_]*$") ~= nil or method:match("^has[%w_]*$") ~= nil
-    or method:match("^can[%w_]*$") ~= nil or method == "read")
+  return type(method) == "string" and #method <= 64 and method:match("^[%w_]+$") ~= nil
+end
+local function rnHasMethod(address, method)
+  if not rnAllowedMethod(method) then return false end
+  if not rawComponent.methods then return true end
+  local ok, listed = pcall(rawComponent.methods, address)
+  if not ok or type(listed) ~= "table" then return true end
+  for key, value in pairs(listed) do
+    local name = type(key) == "number" and value or key
+    if name == method then return true end
+  end
+  return false
 end
 local function rnEncode(value, depth, seen)
   depth, seen = depth or 0, seen or {}
@@ -287,7 +295,7 @@ local function rnManifest()
         if okMethods and type(listed) == "table" then
           for key, value in pairs(listed) do
             local name = type(key) == "number" and value or key
-            if type(name) == "string" and (value == true or type(key) == "number" or type(value) == "string") then
+            if type(name) == "string" then
               methods[name] = true
             end
           end
@@ -374,7 +382,7 @@ local function rnHook(eventName, localModem, remoteModem, port, distance, magic,
   elseif operation == "REQ" then
     local requester, requestId, address, method, encodedArgs = args[1], args[2], args[3], args[4], args[5]
     if type(requester) ~= "string" or requester == rnNodeId or type(requestId) ~= "string" or type(address) ~= "string"
-      or type(encodedArgs) ~= "string" or not rnAllowedMethod(method) or not rnAllowedType(rnRawType(address)) then return end
+      or type(encodedArgs) ~= "string" or not rnAllowedType(rnRawType(address)) or not rnHasMethod(address, method) then return end
     local decoded, nextPos, valid = rnDecode(encodedArgs)
     local ok, values, err = false, nil, "invalid arguments"
     if valid and nextPos > #encodedArgs and type(decoded) == "table" then
@@ -8537,7 +8545,7 @@ end
     end
     local function draw()
       cls(); bar(1, "REACTOS  /  REACTNET", 0x101A22, 0x36D6D6)
-      color(0x0A1218, 0xAFC2CB); gpu.set(2, 3, "WIRELESS COMPONENT BRIDGE  |  TELEMETRY ONLY")
+      color(0x0A1218, 0xAFC2CB); gpu.set(2, 3, "WIRELESS COMPONENT BRIDGE  |  NTM + RBMK")
       local active = reactnet.enabled
       color(0x14212B, active and GREEN or 0xFF6B6B); gpu.fill(2, 5, W - 3, 3, " ")
       gpu.set(4, 6, active and ("STATUS  ONLINE  ·  " .. tostring(reactnet.status)) or ("STATUS  OFFLINE  ·  " .. tostring(status)))
@@ -12373,7 +12381,7 @@ return { clusters = clusters, bases = bases, archive = archive, stats = stats, b
 
   def("reactnet", "reactnet", "Configure wireless ReactNET component sharing", reactNetApp,
     "Open ReactNET. Enable it on multiple computers with wireless modems and the same channel.\n"
-    .. "ReactNET exposes remote NTM and RBMK telemetry to the existing apps as read-only components.")
+    .. "ReactNET exposes remote NTM and RBMK components to existing apps, including supported controls.")
 
   def("desktop|gui", "desktop", "Launch the touch/click graphical desktop", desktopApp,
     "Click (or physically tap, on a touch-capable screen) an icon:\n"
