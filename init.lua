@@ -1,5 +1,5 @@
 -- =====================================================================
---  ReactOS-OC v5.8  -  single-file OS for OpenComputers (Lua 5.2/5.3)
+--  ReactOS-OC v5.9  -  single-file OS for OpenComputers (Lua 5.2/5.3)
 --
 --  Runs in TWO environments (auto-detected):
 --    BARE   : loaded as /init.lua by the EEPROM BIOS (no OpenOS)
@@ -31,7 +31,9 @@ end
 -- IMPORTANT: OpenComputers truncates read counts to 32 bits. math.maxinteger
 -- becomes -1 there (reads nothing!), math.huge is what OpenOS itself uses.
 local BIG = math.huge
-local VERSION = "ReactOS-OC v5.8"
+local VERSION = "ReactOS-OC v5.9"
+local cfg
+local reactnet = { enabled = false, peers = {}, remote = {}, pending = {}, sequence = 0, opened = {}, status = "OFF" }
 local function componentAddresses(kind)
   local result = {}
   if not component or type(component.list) ~= "function" then return result end
@@ -135,6 +137,7 @@ local function pull(t)
     for i = 1, signal.n do signal[i] = select(i, ...) end
   end
   capture(rawpull(t))
+  if reactnet.tick then pcall(reactnet.tick) end
   local e, a, b, c, d = signal[1], signal[2], signal[3], signal[4], signal[5]
   if e then
     if e == "component_added" then
@@ -147,6 +150,354 @@ local function pull(t)
     for i = 1, #hooks do pcall(hooks[i], unpackValues(signal, 1, signal.n)) end
   end
   return unpackValues(signal, 1, signal.n)
+end
+
+------------------------------------------------------------------
+-- ReactNET: read-only NTM/RBMK component bridge over wireless modems.
+-- Each ReactOS computer shares only telemetry methods; every peer sees
+-- virtual component addresses through the normal component API.
+------------------------------------------------------------------
+do
+local rnPort, rnMagic = 48371, "REACTNET1"
+local rawComponent = {
+  list = component and component.list, type = component and component.type,
+  methods = component and component.methods, proxy = component and component.proxy,
+  invoke = component and component.invoke,
+}
+local function rnAllowedType(kind)
+  return type(kind) == "string" and (kind:match("^ntm_") ~= nil or kind == "rbmk_console")
+end
+local function rnAllowedMethod(method)
+  return type(method) == "string" and (method:match("^get[%w_]*$") ~= nil
+    or method:match("^is[%w_]*$") ~= nil or method:match("^has[%w_]*$") ~= nil
+    or method:match("^can[%w_]*$") ~= nil or method == "read")
+end
+local function rnEncode(value, depth, seen)
+  depth, seen = depth or 0, seen or {}
+  local kind = type(value)
+  if kind == "nil" then return "z" end
+  if kind == "boolean" then return value and "b1" or "b0" end
+  if kind == "number" then
+    if value ~= value or value == math.huge or value == -math.huge then return nil end
+    local s = string.format("%.17g", value)
+    return "n" .. #s .. ":" .. s
+  end
+  if kind == "string" then return "s" .. #value .. ":" .. value end
+  if kind ~= "table" or depth >= 5 or seen[value] then return nil end
+  seen[value] = true
+  local entries = {}
+  for key, item in pairs(value) do
+    local kt = type(key)
+    if kt == "string" or kt == "number" or kt == "boolean" then
+      local k, v = rnEncode(key, depth + 1, seen), rnEncode(item, depth + 1, seen)
+      if k and v then entries[#entries + 1] = k .. v end
+      if #entries >= 160 then break end
+    end
+  end
+  seen[value] = nil
+  return "t" .. #entries .. ":" .. table.concat(entries)
+end
+local function rnDecode(data, pos, depth)
+  pos, depth = pos or 1, depth or 0
+  if depth > 5 or pos > #data then return nil, pos, false end
+  local tag = data:sub(pos, pos)
+  pos = pos + 1
+  if tag == "z" then return nil, pos, true end
+  if tag == "b" then
+    local bit = data:sub(pos, pos); if bit ~= "0" and bit ~= "1" then return nil, pos, false end
+    return bit == "1", pos + 1, true
+  end
+  local colon = data:find(":", pos, true)
+  if not colon then return nil, pos, false end
+  local count = tonumber(data:sub(pos, colon - 1))
+  if not count or count < 0 or count > 65536 or count ~= math.floor(count) then return nil, pos, false end
+  pos = colon + 1
+  if tag == "s" or tag == "n" then
+    local last = pos + count - 1
+    if last > #data then return nil, pos, false end
+    local raw = data:sub(pos, last)
+    if tag == "s" then return raw, last + 1, true end
+    local value = tonumber(raw)
+    return value, last + 1, value ~= nil
+  end
+  if tag ~= "t" or count > 160 then return nil, pos, false end
+  local value = {}
+  for _ = 1, count do
+    local key, afterKey, keyOk = rnDecode(data, pos, depth + 1)
+    if not keyOk or key == nil then return nil, pos, false end
+    local item, afterItem, itemOk = rnDecode(data, afterKey, depth + 1)
+    if not itemOk then return nil, pos, false end
+    value[key], pos = item, afterItem
+  end
+  return value, pos, true
+end
+local function rnPack(...)
+  local values = { n = select("#", ...), ... }
+  return values
+end
+local function rnComputerId()
+  if computer and type(computer.address) == "function" then
+    local ok, value = pcall(computer.address)
+    if ok and type(value) == "string" and value ~= "" then return value end
+  end
+  if rawComponent.list then
+    local ok, iterator = pcall(rawComponent.list, "computer")
+    if ok and type(iterator) == "function" then local address = iterator(); if address then return address end end
+  end
+  return "reactos-" .. tostring(math.floor(computer.uptime() * 1000))
+end
+local rnNodeId = rnComputerId()
+local function rnModems()
+  local result = {}
+  if not rawComponent.list then return result end
+  local ok, iterator = pcall(rawComponent.list, "modem")
+  if ok and type(iterator) == "function" then
+    while #result < 16 do local address = iterator(); if not address then break end; result[#result + 1] = address end
+  end
+  return result
+end
+local function rnRawType(address)
+  if not rawComponent.type then return nil end
+  local ok, value = pcall(rawComponent.type, address)
+  return ok and value or nil
+end
+local function rnSend(target, operation, ...)
+  local key = tostring(cfg.reactnet_channel or "reactnet")
+  local sent = false
+  for _, modem in ipairs(reactnet.modems or {}) do
+    local ok, result
+    if target then ok, result = pcall(rawComponent.invoke, modem, "send", target, rnPort, rnMagic, key, operation, ...)
+    else ok, result = pcall(rawComponent.invoke, modem, "broadcast", rnPort, rnMagic, key, operation, ...) end
+    if ok and result ~= false then sent = true end
+  end
+  return sent
+end
+local function rnManifest()
+  local records, seen = {}, {}
+  if not rawComponent.list then return records end
+  local ok, iterator = pcall(rawComponent.list)
+  if not ok or type(iterator) ~= "function" then return records end
+  while #records < 64 do
+    local address, kind = iterator()
+    if not address then break end
+    if rnAllowedType(kind) then
+      local methods, methodList = {}, {}
+      if rawComponent.methods then
+        local okMethods, listed = pcall(rawComponent.methods, address)
+        if okMethods and type(listed) == "table" then
+          for key, value in pairs(listed) do
+            local name = type(key) == "number" and value or key
+            if type(name) == "string" and (value == true or type(key) == "number" or type(value) == "string") then
+              methods[name] = true
+            end
+          end
+        end
+      end
+      for name in pairs(methods) do if rnAllowedMethod(name) then methodList[#methodList + 1] = name end end
+      table.sort(methodList)
+      local identity = kind .. ":" .. address
+      if not seen[identity] then records[#records + 1] = { address = address, kind = kind, methods = methodList }; seen[identity] = true end
+    end
+  end
+  return records
+end
+local function rnInstallRecords(peerId, records)
+  local peer = reactnet.peers[peerId]
+  if not peer or type(records) ~= "table" then return end
+  local fresh, count = {}, 0
+  for _, record in ipairs(records) do
+    if type(record) == "table" and type(record.address) == "string" and rnAllowedType(record.kind) then
+      local virtual = "RNET:" .. peerId .. ":" .. record.address
+      local methods = {}
+      if type(record.methods) == "table" then for _, name in ipairs(record.methods) do if rnAllowedMethod(name) then methods[name] = true end end end
+      fresh[virtual] = { peer = peerId, address = record.address, kind = record.kind, methods = methods }
+      count = count + 1
+      if count >= 64 then break end
+    end
+  end
+  for address, item in pairs(reactnet.remote) do if item.peer == peerId then reactnet.remote[address] = nil end end
+  for address, item in pairs(fresh) do reactnet.remote[address] = item end
+  peer.count, peer.listed = count, true
+end
+local function rnRequest(peerId, address, method, ...)
+  local peer = reactnet.peers[peerId]
+  if not reactnet.enabled or not peer or not peer.modem or not rnAllowedMethod(method) then return false, "ReactNET unavailable or method denied" end
+  reactnet.sequence = reactnet.sequence + 1
+  local requestId = rnNodeId:sub(1, 8) .. "-" .. tostring(reactnet.sequence)
+  local args = rnEncode(rnPack(...))
+  if not args or #args > 6000 then return false, "ReactNET request is too large" end
+  local pending = { done = false }
+  reactnet.pending[requestId] = pending
+  if not rnSend(peer.modem, "REQ", rnNodeId, requestId, address, method, args) then
+    reactnet.pending[requestId] = nil; return false, "ReactNET send failed"
+  end
+  local deadline = computer.uptime() + 0.8
+  while not pending.done and computer.uptime() < deadline do pull(math.min(0.05, math.max(0, deadline - computer.uptime()))) end
+  reactnet.pending[requestId] = nil
+  if not pending.done then return false, "ReactNET timed out" end
+  if not pending.ok then return false, pending.error or "remote component call failed" end
+  local values = pending.values or { n = 0 }
+  return true, values
+end
+local function rnHook(eventName, localModem, remoteModem, port, distance, magic, channel, operation, ...)
+  if eventName ~= "modem_message" or tonumber(port) ~= rnPort or magic ~= rnMagic
+    or tostring(channel) ~= tostring(cfg.reactnet_channel or "reactnet") or not reactnet.enabled then return end
+  if type(remoteModem) ~= "string" or remoteModem == "" then return end
+  local args = rnPack(...)
+  if operation == "HELLO" then
+    local peerId, name = args[1], args[2]
+    if type(peerId) ~= "string" or peerId == rnNodeId then return end
+    local peer = reactnet.peers[peerId] or {}
+    peer.modem, peer.name, peer.seen = remoteModem, tostring(name or peerId), computer.uptime()
+    reactnet.peers[peerId] = peer
+    if not peer.listRequested or computer.uptime() - (peer.listRequestedAt or 0) > 15 then
+      peer.listRequested, peer.listRequestedAt = true, computer.uptime()
+      rnSend(remoteModem, "LISTREQ", rnNodeId)
+    end
+  elseif operation == "LISTREQ" then
+    local requester = args[1]
+    if type(requester) == "string" and requester ~= rnNodeId then
+      local records = rnManifest()
+      local payload = rnEncode(records)
+      if payload and #payload <= 6000 then rnSend(remoteModem, "LIST", rnNodeId, payload) end
+    end
+  elseif operation == "LIST" then
+    local peerId, payload = args[1], args[2]
+    if type(peerId) == "string" and type(payload) == "string" and reactnet.peers[peerId] then
+      local records, nextPos, valid = rnDecode(payload)
+      if valid and nextPos > #payload then
+        local peer = reactnet.peers[peerId]
+        peer.modem, peer.seen = remoteModem, computer.uptime()
+        rnInstallRecords(peerId, records)
+      end
+    end
+  elseif operation == "REQ" then
+    local requester, requestId, address, method, encodedArgs = args[1], args[2], args[3], args[4], args[5]
+    if type(requester) ~= "string" or requester == rnNodeId or type(requestId) ~= "string" or type(address) ~= "string"
+      or type(encodedArgs) ~= "string" or not rnAllowedMethod(method) or not rnAllowedType(rnRawType(address)) then return end
+    local decoded, nextPos, valid = rnDecode(encodedArgs)
+    local ok, values, err = false, nil, "invalid arguments"
+    if valid and nextPos > #encodedArgs and type(decoded) == "table" then
+      local result = rnPack(pcall(rawComponent.invoke, address, method, unpackValues(decoded, 1, decoded.n or #decoded)))
+      ok = result[1] == true
+      if ok then
+        values = { n = result.n - 1 }
+        for i = 2, result.n do values[i - 1] = result[i] end
+      else err = tostring(result[2] or "remote call failed") end
+    end
+    local response = rnEncode(ok and values or { n = 0 })
+    if response and #response <= 6000 then rnSend(remoteModem, "RESP", rnNodeId, requestId, ok, ok and response or err) end
+  elseif operation == "RESP" then
+    local peerId, requestId, ok, payload = args[1], args[2], args[3], args[4]
+    local pending = type(requestId) == "string" and reactnet.pending[requestId]
+    if pending and type(peerId) == "string" and reactnet.peers[peerId] then
+      pending.done, pending.ok = true, ok == true
+      if pending.ok and type(payload) == "string" then
+        local values, nextPos, valid = rnDecode(payload)
+        if valid and nextPos > #payload and type(values) == "table" then pending.values = values else pending.ok, pending.error = false, "invalid ReactNET response" end
+      else pending.error = tostring(payload or "remote call failed") end
+    end
+  end
+end
+local function rnStart(enabled)
+  if not enabled then
+    reactnet.enabled = false
+    for address, opened in pairs(reactnet.opened) do if opened then pcall(rawComponent.invoke, address, "close", rnPort) end end
+    reactnet.opened, reactnet.peers, reactnet.remote = {}, {}, {}
+    for i = #hooks, 1, -1 do if hooks[i] == rnHook then table.remove(hooks, i) end end
+    reactnet.status = "OFF"
+    return true
+  end
+  reactnet.modems = rnModems()
+  if #reactnet.modems == 0 then reactnet.status = "NO MODEM"; return nil, "Connect a wireless modem to each computer." end
+  local openedCount = 0
+  for _, address in ipairs(reactnet.modems) do
+    local wasOpen, isOpen = false, false
+    local ok, value = pcall(rawComponent.invoke, address, "isOpen", rnPort); wasOpen = ok and value == true
+    ok, value = pcall(rawComponent.invoke, address, "open", rnPort); isOpen = ok and value == true
+    if wasOpen or isOpen then reactnet.opened[address] = not wasOpen; openedCount = openedCount + 1 end
+  end
+  if openedCount == 0 then reactnet.status = "PORT UNAVAILABLE"; return nil, "Could not open the ReactNET modem port." end
+  reactnet.enabled = true
+  local found = false
+  for _, fn in ipairs(hooks) do if fn == rnHook then found = true end end
+  if not found then hooks[#hooks + 1] = rnHook end
+  reactnet.status = "SEARCHING · " .. tostring(openedCount) .. " MODEM"
+  reactnet.nextHello = 0
+  rnSend(nil, "HELLO", rnNodeId, tostring(cfg.hostname or "ReactOS computer"))
+  return true
+end
+local function rnTick()
+  if reactnet.enabled and computer.uptime() >= (reactnet.nextHello or 0) then
+    rnSend(nil, "HELLO", rnNodeId, tostring(cfg.hostname or "ReactOS computer"))
+    reactnet.nextHello = computer.uptime() + 8
+  end
+  if reactnet.enabled then
+    for id, peer in pairs(reactnet.peers) do
+      if peer.seen and computer.uptime() - peer.seen > 60 then
+        for address, item in pairs(reactnet.remote) do if item.peer == id then reactnet.remote[address] = nil end end
+        reactnet.peers[id] = nil
+      end
+    end
+  end
+end
+local function rnRemote(address) return reactnet.remote[address] end
+
+-- Present peer telemetry as ordinary component APIs so existing apps can
+-- enumerate and inspect remote reactor equipment without per-app networking.
+if component and rawComponent.list and rawComponent.invoke then
+  component.list = function(filter, exact)
+    local entries, seen = {}, {}
+    local ok, iterator = pcall(rawComponent.list)
+    if ok and type(iterator) == "function" then
+      while #entries < 128 do
+        local address, kind = iterator(); if not address then break end
+        if not seen[address] and (filter == nil or (exact and kind == filter) or (not exact and tostring(kind):find(tostring(filter), 1, true))) then
+          entries[#entries + 1] = { address, kind }; seen[address] = true
+        end
+      end
+    end
+    for address, item in pairs(reactnet.remote) do
+      if not seen[address] and (filter == nil or (exact and item.kind == filter) or (not exact and tostring(item.kind):find(tostring(filter), 1, true))) then
+        entries[#entries + 1] = { address, item.kind }; seen[address] = true
+      end
+    end
+    table.sort(entries, function(a, b) return a[1] < b[1] end)
+    local index = 0
+    return function() index = index + 1; local item = entries[index]; if item then return item[1], item[2] end end
+  end
+  if rawComponent.type then
+    component.type = function(address) local item = rnRemote(address); return item and item.kind or rawComponent.type(address) end
+  end
+  if rawComponent.methods then
+    component.methods = function(address)
+      local item = rnRemote(address)
+      if not item then return rawComponent.methods(address) end
+      local methods = {}; for name in pairs(item.methods) do methods[name] = true end; return methods
+    end
+  end
+  component.invoke = function(address, method, ...)
+    local item = rnRemote(address)
+    if item then
+      local ok, values = rnRequest(item.peer, item.address, method, ...)
+      if not ok then error(values, 2) end
+      return unpackValues(values, 1, values.n or #values)
+    end
+    return rawComponent.invoke(address, method, ...)
+  end
+  if rawComponent.proxy then
+    component.proxy = function(address)
+      local item = rnRemote(address)
+      if not item then return rawComponent.proxy(address) end
+      local proxy = { address = address, type = item.kind }
+      return setmetatable(proxy, { __index = function(_, method)
+        if not rnAllowedMethod(method) or (next(item.methods) and not item.methods[method]) then return nil end
+        return function(...) return component.invoke(address, method, ...) end
+      end })
+    end
+  end
+end
+reactnet.start, reactnet.tick, reactnet.nodeId = rnStart, rnTick, rnNodeId
 end
 
 ------------------------------------------------------------------
@@ -463,7 +814,7 @@ end
 ------------------------------------------------------------------
 -- 3. Config, environment variables, aliases
 ------------------------------------------------------------------
-local cfg = {}
+cfg = {}
 local ENV = { OS = "ReactOS-OC", PATH = "/System32;/ProgramFiles;/bin", HOME = "/Users" }
 local ALIAS = {}
 
@@ -8160,6 +8511,82 @@ end
     end
   end
 
+  local function reactNetApp()
+    local status = reactnet.status or "OFF"
+    local function setEnabled(enable)
+      if enable then
+        cfg.reactnet = "1"
+        local ok, reason = reactnet.start(true)
+        if not ok then cfg.reactnet = "0"; status = tostring(reason or reactnet.status)
+        else status = "ReactNET enabled · discovering nearby computers" end
+      else
+        reactnet.start(false); cfg.reactnet = "0"; status = "ReactNET disabled"
+      end
+      cfgSave()
+    end
+    local function chooseChannel()
+      out("\nReactNET channel (letters, numbers, _ or -, max 24): ")
+      local value = trim(readline()):lower():gsub("[^%w_%-]", ""):sub(1, 24)
+      if value == "" then status = "Channel unchanged (empty input)"; return end
+      local wasEnabled = reactnet.enabled
+      if wasEnabled then reactnet.start(false) end
+      cfg.reactnet_channel = value
+      if wasEnabled then local ok, reason = reactnet.start(true); status = ok and ("Channel set to " .. value) or tostring(reason)
+      else status = "Channel set to " .. value end
+      cfgSave()
+    end
+    local function draw()
+      cls(); bar(1, "REACTOS  /  REACTNET", 0x101A22, 0x36D6D6)
+      color(0x0A1218, 0xAFC2CB); gpu.set(2, 3, "WIRELESS COMPONENT BRIDGE  |  TELEMETRY ONLY")
+      local active = reactnet.enabled
+      color(0x14212B, active and GREEN or 0xFF6B6B); gpu.fill(2, 5, W - 3, 3, " ")
+      gpu.set(4, 6, active and ("STATUS  ONLINE  ·  " .. tostring(reactnet.status)) or ("STATUS  OFFLINE  ·  " .. tostring(status)))
+      color(0x0A1218, 0xAFC2CB)
+      gpu.set(3, 10, "CHANNEL  " .. tostring(cfg.reactnet_channel or "reactnet"))
+      gpu.set(3, 11, "THIS COMPUTER  " .. tostring(reactnet.nodeId):sub(1, 20))
+      local peers = {}
+      for id, peer in pairs(reactnet.peers) do peers[#peers + 1] = { id = id, peer = peer } end
+      table.sort(peers, function(a, b) return a.id < b.id end)
+      local remoteCount = 0; for _ in pairs(reactnet.remote) do remoteCount = remoteCount + 1 end
+      color(0x36D6D6, 0x0A1218); gpu.set(3, 13, "CONNECTED COMPUTERS  " .. #peers .. "     SHARED COMPONENTS  " .. remoteCount)
+      color(0x14212B, 0x14212B); gpu.fill(2, 14, W - 3, math.max(1, H - 18), " ")
+      color(0xAFC2CB, 0x14212B)
+      local y = 15
+      if #peers == 0 then gpu.set(4, y, active and "Searching for ReactNET peers on the same channel..." or "Enable ReactNET on two computers using the same channel.")
+      else
+        for _, entry in ipairs(peers) do
+          if y >= H - 4 then break end
+          local online = computer.uptime() - (entry.peer.seen or 0) < 20
+          color(0x14212B, online and GREEN or 0xFFB454)
+          gpu.set(4, y, unicode.sub((online and "● " or "○ ") .. tostring(entry.peer.name) .. "  [" .. entry.id:sub(1, 12) .. "]  " .. tostring(entry.peer.count or 0) .. " components", 1, math.max(1, W - 7)))
+          y = y + 1
+        end
+      end
+      color(GRAY, BLACK); gpu.fill(1, H, W, 1, " ")
+      gpu.set(2, H, "N: TOGGLE   C: CHANNEL   R: RESCAN   Q: CLOSE")
+    end
+    local function rescan()
+      if not reactnet.enabled then status = "Enable ReactNET first"; return end
+      reactnet.peers = {}; reactnet.remote = {}; reactnet.nextHello = 0; reactnet.tick(); status = "Searching for peers..."
+    end
+    draw()
+    while true do
+      local e, _, ch, code = pull(0.5)
+      if e == "key_down" then
+        if ch == 113 or ch == 81 or ch == 27 or code == 1 then cls(); return
+        elseif ch == 110 or ch == 78 then setEnabled(not reactnet.enabled); draw()
+        elseif ch == 99 or ch == 67 then chooseChannel(); draw()
+        elseif ch == 114 or ch == 82 then rescan(); draw() end
+      elseif e == "touch" and code == H then
+        if ch < math.floor(W * 0.35) then setEnabled(not reactnet.enabled)
+        elseif ch < math.floor(W * 0.67) then chooseChannel()
+        else rescan() end
+        draw()
+      elseif e == "modem_message" then draw()
+      end
+    end
+  end
+
   local function buildIcons()
     local icons = {
       { name = "ME Storage", box = 0x2060A0, glyph = "ME", app = "me" },
@@ -8171,6 +8598,7 @@ end
       { name = "Fusion Monitor", box = 0x205868, glyph = "FUSION", fg = 0xFFFFFF, app = "fusion" },
       { name = "ICF Control", box = 0x905030, glyph = "ICF", fg = 0xFFFFFF, app = "icf" },
       { name = "Satellite Finder", box = 0x705030, glyph = "SATLINK", fg = 0xFFFFFF, app = "satfinder" },
+      { name = "ReactNET", box = 0x106878, glyph = "RNET", fg = 0xFFFFFF, app = "reactnet" },
       { name = "Particle Accelerator", box = 0x206080, glyph = "PARTICLE", fg = 0xFFFFFF, app = "particle" },
       { name = "Battery Power", box = 0x206850, glyph = "BATTERY", fg = 0xFFFFFF, app = "battery" },
       { name = "Weather & Time", box = 0x207080, glyph = "WX", fg = 0xFFFFFF, app = "weather" },
@@ -8202,6 +8630,7 @@ end
       { label = "Fusion Monitor", app = "fusion" },
       { label = "ICF Control", app = "icf" },
       { label = "Satellite Finder", app = "satfinder" },
+      { label = "ReactNET", app = "reactnet" },
       { label = "Particle Accelerator", app = "particle" },
       { label = "Battery Power", app = "battery" },
       { label = "Weather & Time", app = "weather" },
@@ -11023,6 +11452,7 @@ return { clusters = clusters, bases = bases, archive = archive, stats = stats, b
       me = "ME Storage", rs = "RS Storage", settings = "Settings", notepad = "Notepad",
       terminal = "Terminal", rbmk = "RBMK Console", fusion = "Fusion Monitor", icf = "ICF Control", weather = "Weather & Time", radar = "NTM Radar", gasturbine = "Gas Turbine", vent = "Atmospheric Vent", stardar = "Stardar", rocketpad = "Rocket Pad", particle = "Particle Accelerator", battery = "Battery Power", reactx = "ReactX", reactsli = "ReactSLI", music = "Music Player",
       satfinder = "Satellite Finder",
+      reactnet = "ReactNET",
       gallery = "Gallery", messages = "Messages", credits = "Credits", emfind = "Emission Finder",
     }
     local function draw()
@@ -11099,6 +11529,7 @@ return { clusters = clusters, bases = bases, archive = archive, stats = stats, b
       elseif app == "fusion" then fusionApp()
       elseif app == "icf" then icfApp()
       elseif app == "satfinder" then satelliteFinderApp()
+      elseif app == "reactnet" then reactNetApp()
       elseif app == "emfind" then local ok, err = runLua(EMFIND_SOURCE, "emfind.lua", {}); if not ok then showAppError("Emission Finder", err) end
       elseif app == "weather" then weatherTimeApp()
       elseif app == "radar" then ntmComponentApp("ntm_radar", "RADAR")
@@ -11940,6 +12371,10 @@ return { clusters = clusters, bases = bases, archive = archive, stats = stats, b
   sharedMusicApp = musicApp
   def("music", "music", "Open the Computronics tape music player", function() musicApp() end)
 
+  def("reactnet", "reactnet", "Configure wireless ReactNET component sharing", reactNetApp,
+    "Open ReactNET. Enable it on multiple computers with wireless modems and the same channel.\n"
+    .. "ReactNET exposes remote NTM and RBMK telemetry to the existing apps as read-only components.")
+
   def("desktop|gui", "desktop", "Launch the touch/click graphical desktop", desktopApp,
     "Click (or physically tap, on a touch-capable screen) an icon:\n"
     .. "  ME Storage - the AE2 storage viewer\n"
@@ -12173,6 +12608,10 @@ end
 
 local function startup()
   cfgLoad()
+  if cfg.reactnet == "1" then
+    local ok, reason = reactnet.start(true)
+    if not ok then klog("ReactNET startup: " .. tostring(reason or reactnet.status)) end
+  end
   for n in (cfg.services or ""):gmatch("[^,]+") do
     local ok, e = svcStart(n)
     if not ok then
